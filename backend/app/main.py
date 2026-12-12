@@ -1,0 +1,267 @@
+"""API del catálogo de juegos (FastAPI + PostgreSQL)."""
+
+import os
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+from pydantic import BaseModel, Field, StringConstraints, field_validator
+
+BASE_DIR = Path(__file__).resolve().parent.parent          # backend/
+FRONTEND_DIR = BASE_DIR.parent / "frontend"
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", BASE_DIR / "uploads"))
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL", "postgresql://juegos:juegos@localhost:5432/juegos"
+)
+
+TIPOS_IMAGEN = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/avif": ".avif",
+    "image/svg+xml": ".svg",
+}
+MAX_BYTES = 10 * 1024 * 1024  # 10 MB por imagen
+
+# check_connection: si PostgreSQL se reinició, descarta conexiones muertas y abre nuevas.
+pool = ConnectionPool(
+    DATABASE_URL,
+    open=False,
+    kwargs={"row_factory": dict_row},
+    check=ConnectionPool.check_connection,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    pool.open(wait=True)
+    yield
+    pool.close()
+
+
+app = FastAPI(title="Catálogo de juegos", lifespan=lifespan)
+
+
+# ---------- Modelos ----------
+
+Texto = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class JuegoIn(BaseModel):
+    nombre: Texto
+    compania: Texto
+    descripcion: Texto
+    calificacion: int | None = Field(default=None, ge=1, le=10)
+    imagenes: list[Texto] = Field(default_factory=list, description="URLs de las imágenes")
+
+    @field_validator("calificacion", mode="before")
+    @classmethod
+    def vacio_es_none(cls, v):
+        return None if v == "" else v
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "nombre": "Mario Kart 8",
+                "compania": "Nintendo",
+                "descripcion": "Carreras de karts.",
+                "calificacion": 9,
+                "imagenes": ["https://example.com/portada.jpg"],
+            }
+        }
+    }
+
+
+class Imagen(BaseModel):
+    id: int
+    url: str
+
+
+class Juego(BaseModel):
+    id: int
+    nombre: str
+    compania: str
+    descripcion: str
+    calificacion: int | None
+    imagenes: list[Imagen]
+
+
+class JuegoResumen(BaseModel):
+    id: int
+    nombre: str
+    compania: str
+    portada: str | None
+
+
+class ResumenCompania(BaseModel):
+    compania: str
+    total: int
+    promedio: float | None
+
+
+class Subida(BaseModel):
+    url: str
+
+
+# ---------- Helpers ----------
+
+def _cargar_juego(cur, juego_id: int) -> dict:
+    cur.execute(
+        "SELECT id, nombre, compania, descripcion, calificacion FROM juegos WHERE id = %s",
+        (juego_id,),
+    )
+    juego = cur.fetchone()
+    if juego is None:
+        raise HTTPException(status_code=404, detail=f"No existe el juego {juego_id}")
+    cur.execute(
+        "SELECT id, url FROM imagenes WHERE juego_id = %s ORDER BY orden, id",
+        (juego_id,),
+    )
+    juego["imagenes"] = cur.fetchall()
+    return juego
+
+
+def _guardar_imagenes(cur, juego_id: int, urls: list[str]) -> None:
+    for orden, url in enumerate(urls):
+        cur.execute(
+            "INSERT INTO imagenes (juego_id, url, orden) VALUES (%s, %s, %s)",
+            (juego_id, url, orden),
+        )
+
+
+def _borrar_archivos(urls: list[str]) -> None:
+    """Borra del disco las imágenes subidas que ya no usa nadie."""
+    for url in urls:
+        if url.startswith("/uploads/"):
+            ruta = UPLOAD_DIR / Path(url).name
+            ruta.unlink(missing_ok=True)
+
+
+def _urls_huerfanas(cur, urls: list[str]) -> list[str]:
+    huerfanas = []
+    for url in urls:
+        cur.execute("SELECT 1 FROM imagenes WHERE url = %s LIMIT 1", (url,))
+        if cur.fetchone() is None:
+            huerfanas.append(url)
+    return huerfanas
+
+
+# ---------- Endpoints de juegos ----------
+
+@app.get("/api/juegos", response_model=list[JuegoResumen], tags=["juegos"])
+def listar_juegos(compania: str | None = Query(default=None, description="Filtra por compañía")):
+    sql = """
+        SELECT j.id, j.nombre, j.compania,
+               (SELECT i.url FROM imagenes i WHERE i.juego_id = j.id
+                ORDER BY i.orden, i.id LIMIT 1) AS portada
+        FROM juegos j
+    """
+    params: list = []
+    if compania and compania.strip():
+        sql += " WHERE lower(j.compania) = lower(%s)"
+        params.append(compania.strip())
+    sql += " ORDER BY lower(j.nombre), j.id"
+    with pool.connection() as conn, conn.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+
+@app.get("/api/juegos/{juego_id}", response_model=Juego, tags=["juegos"])
+def ver_juego(juego_id: int):
+    with pool.connection() as conn, conn.cursor() as cur:
+        return _cargar_juego(cur, juego_id)
+
+
+@app.post("/api/juegos", response_model=Juego, status_code=status.HTTP_201_CREATED, tags=["juegos"])
+def crear_juego(datos: JuegoIn):
+    with pool.connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """INSERT INTO juegos (nombre, compania, descripcion, calificacion)
+               VALUES (%s, %s, %s, %s) RETURNING id""",
+            (datos.nombre, datos.compania, datos.descripcion, datos.calificacion),
+        )
+        juego_id = cur.fetchone()["id"]
+        _guardar_imagenes(cur, juego_id, datos.imagenes)
+        return _cargar_juego(cur, juego_id)
+
+
+@app.put("/api/juegos/{juego_id}", response_model=Juego, tags=["juegos"])
+def editar_juego(juego_id: int, datos: JuegoIn):
+    with pool.connection() as conn, conn.cursor() as cur:
+        anteriores = [i["url"] for i in _cargar_juego(cur, juego_id)["imagenes"]]
+        cur.execute(
+            """UPDATE juegos SET nombre = %s, compania = %s, descripcion = %s, calificacion = %s
+               WHERE id = %s""",
+            (datos.nombre, datos.compania, datos.descripcion, datos.calificacion, juego_id),
+        )
+        cur.execute("DELETE FROM imagenes WHERE juego_id = %s", (juego_id,))
+        _guardar_imagenes(cur, juego_id, datos.imagenes)
+        juego = _cargar_juego(cur, juego_id)
+        quitadas = [u for u in anteriores if u not in datos.imagenes]
+        huerfanas = _urls_huerfanas(cur, quitadas)
+    _borrar_archivos(huerfanas)
+    return juego
+
+
+@app.delete("/api/juegos/{juego_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["juegos"])
+def borrar_juego(juego_id: int):
+    with pool.connection() as conn, conn.cursor() as cur:
+        urls = [i["url"] for i in _cargar_juego(cur, juego_id)["imagenes"]]
+        # ON DELETE CASCADE borra también sus filas en "imagenes"
+        cur.execute("DELETE FROM juegos WHERE id = %s", (juego_id,))
+        huerfanas = _urls_huerfanas(cur, urls)
+    _borrar_archivos(huerfanas)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------- Resumen por compañía ----------
+
+@app.get("/api/resumen", response_model=list[ResumenCompania], tags=["resumen"])
+def resumen():
+    with pool.connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT compania,
+                      COUNT(*)::int AS total,
+                      ROUND(AVG(calificacion), 1)::float AS promedio
+               FROM juegos
+               GROUP BY compania
+               ORDER BY lower(compania)"""
+        )
+        return cur.fetchall()
+
+
+# ---------- Subida de imágenes ----------
+
+@app.post("/api/imagenes", response_model=Subida, status_code=status.HTTP_201_CREATED, tags=["imagenes"])
+async def subir_imagen(archivo: UploadFile = File(...)):
+    extension = TIPOS_IMAGEN.get(archivo.content_type or "")
+    if extension is None:
+        raise HTTPException(status_code=422, detail="El archivo debe ser una imagen (jpg, png, gif, webp, avif o svg)")
+    contenido = await archivo.read()
+    if not contenido:
+        raise HTTPException(status_code=422, detail="El archivo está vacío")
+    if len(contenido) > MAX_BYTES:
+        raise HTTPException(status_code=422, detail="La imagen supera los 10 MB")
+    nombre = f"{uuid.uuid4().hex}{extension}"
+    (UPLOAD_DIR / nombre).write_bytes(contenido)
+    return {"url": f"/uploads/{nombre}"}
+
+
+# ---------- Archivos estáticos ----------
+
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def index():
+    return FileResponse(FRONTEND_DIR / "index.html")
