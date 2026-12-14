@@ -5,22 +5,23 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile, status
-from fastapi.responses import FileResponse
+from dotenv import load_dotenv
 from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StrictInt, StringConstraints, field_validator
 
 BASE_DIR = Path(__file__).resolve().parent.parent          # backend/
-FRONTEND_DIR = BASE_DIR.parent / "frontend"
+load_dotenv(BASE_DIR.parent / ".env")                       # .env en la raíz del proyecto
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", BASE_DIR / "uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL", "postgresql://juegos:juegos@localhost:5432/juegos"
-)
+DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("Falta DATABASE_URL: copia .env.example como .env en la raíz del proyecto")
 
 TIPOS_IMAGEN = {
     "image/jpeg": ".jpg",
@@ -60,13 +61,20 @@ class JuegoIn(BaseModel):
     nombre: Texto
     compania: Texto
     descripcion: Texto
-    calificacion: int | None = Field(default=None, ge=1, le=10)
+    # StrictInt: solo enteros de verdad (rechaza true, "8" y 8.5)
+    calificacion: StrictInt | None = Field(default=None, ge=1, le=10)
     imagenes: list[Texto] = Field(default_factory=list, description="URLs de las imágenes")
 
-    @field_validator("calificacion", mode="before")
+    @field_validator("imagenes")
     @classmethod
-    def vacio_es_none(cls, v):
-        return None if v == "" else v
+    def urls_validas(cls, urls: list[str]) -> list[str]:
+        for url in urls:
+            if url.startswith("/uploads/"):
+                if not (UPLOAD_DIR / Path(url).name).is_file():
+                    raise ValueError(f"la imagen subida {url} no existe")
+            elif urlparse(url).scheme not in ("http", "https") or not urlparse(url).netloc:
+                raise ValueError(f"'{url}' no es una URL válida (debe empezar con http:// o https://)")
+        return urls
 
     model_config = {
         "json_schema_extra": {
@@ -99,6 +107,7 @@ class JuegoResumen(BaseModel):
     id: int
     nombre: str
     compania: str
+    calificacion: int | None
     portada: str | None
 
 
@@ -160,14 +169,14 @@ def _urls_huerfanas(cur, urls: list[str]) -> list[str]:
 @app.get("/api/juegos", response_model=list[JuegoResumen], tags=["juegos"])
 def listar_juegos(compania: str | None = Query(default=None, description="Filtra por compañía")):
     sql = """
-        SELECT j.id, j.nombre, j.compania,
+        SELECT j.id, j.nombre, j.compania, j.calificacion,
                (SELECT i.url FROM imagenes i WHERE i.juego_id = j.id
                 ORDER BY i.orden, i.id LIMIT 1) AS portada
         FROM juegos j
     """
     params: list = []
     if compania and compania.strip():
-        sql += " WHERE lower(j.compania) = lower(%s)"
+        sql += " WHERE j.compania = %s"  # igual que GROUP BY compania del resumen
         params.append(compania.strip())
     sql += " ORDER BY lower(j.nombre), j.id"
     with pool.connection() as conn, conn.cursor() as cur:
@@ -256,12 +265,6 @@ async def subir_imagen(archivo: UploadFile = File(...)):
     return {"url": f"/uploads/{nombre}"}
 
 
-# ---------- Archivos estáticos ----------
+# ---------- Imágenes subidas (se sirven como archivos) ----------
 
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
-app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
-
-
-@app.get("/", include_in_schema=False)
-def index():
-    return FileResponse(FRONTEND_DIR / "index.html")

@@ -1,0 +1,16 @@
+{
+  "name": "juegos-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "nuxt dev --dotenv ../.env",
+    "build": "nuxt build --dotenv ../.env",
+    "preview": "nuxt preview --dotenv ../.env",
+    "postinstall": "nuxt prepare"
+  },
+  "dependencies": {
+    "nuxt": "^4.7.1",
+    "vue": "^3.5.47",
+    "vue-router": "^5.7.1"
+  }
+}
