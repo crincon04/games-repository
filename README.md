@@ -256,6 +256,7 @@ Tu entrega está lista cuando todo esto se cumple:
 
 Que es la aplicacion?
 Es una aplicacion que registra videojuegos que suben los usuarios de el 1 a el 10, con imagenes que pueden ser subidas desde mi computador o con una url, cada juego tiene su propio apartado, y hay un resumen por compañia
+![alt text](image.png)
 
 Requisitos para correrla
 Docker con docker compose Version Minima: Docker 20+, fue probado con docker 29.1 compose para PostgreSQL
@@ -289,3 +290,28 @@ en backend/: .venv/bin/uvicorn app.main:app --reload --port 8000
 en frontend/: npm run dev
 
 Estructura de las carpetas:
+db/ define las tablas y docker-compose.yml corre PostgreSQL.
+backend/ es la API: recibe las peticiones, valida los datos, ejecuta el SQL y guarda las imágenes subidas.
+frontend/ es la interfaz en Nuxt. Cada archivo de pages/ es una ruta de la app: los corchetes de [id] marcan la parte de la URL que cambia según el juego (/juegos/5), y components/ guarda las piezas que se reutilizan.
+
+Endpoints de la API:
+API
+
+El SQL está escrito a mano en backend/app/main.py; no se usa ORM.
+
+GET /api/juegos: lista los juegos ordenados por nombre. Con ?compania=X filtra por compañía.
+SELECT ... FROM juegos WHERE compania = X ORDER BY nombre
+GET /api/juegos/{id}: muestra un juego con sus imágenes. Si no existe, responde 404.
+SELECT ... FROM juegos WHERE id = X
+POST /api/juegos: crea un juego. Responde 201, o 422 si los datos son inválidos.
+INSERT INTO juegos ...
+PUT /api/juegos/{id}: edita un juego.
+UPDATE juegos ... WHERE id = X
+DELETE /api/juegos/{id}: borra un juego, y sus imágenes se borran con él.
+DELETE FROM juegos WHERE id = X
+GET /api/resumen: cuenta los juegos y saca el promedio de calificación por compañía.
+SELECT compania, COUNT(*), AVG(calificacion) FROM juegos GROUP BY compania
+POST /api/imagenes: sube una imagen y devuelve su URL. No usa SQL.
+
+Decisiones que tome y porque:
+en una parte de el proyecto mientras desarrollaba, note que la UI se veia bastante mal, por lo que decidi usar una skill para que cambiara y sea mas moderna, pero que tampoco parezca muy desarrollada con IA, esto mas que nada para darle un toque unico a la aplicacion.
