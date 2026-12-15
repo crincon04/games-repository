@@ -29,7 +29,7 @@ TIPOS_IMAGEN = {
     "image/gif": ".gif",
     "image/webp": ".webp",
     "image/avif": ".avif",
-    "image/svg+xml": ".svg",
+    # Sin SVG a propósito: un SVG puede llevar <script> y ejecutarlo en el navegador (XSS).
 }
 MAX_BYTES = 10 * 1024 * 1024  # 10 MB por imagen
 
@@ -254,7 +254,7 @@ def resumen():
 async def subir_imagen(archivo: UploadFile = File(...)):
     extension = TIPOS_IMAGEN.get(archivo.content_type or "")
     if extension is None:
-        raise HTTPException(status_code=422, detail="El archivo debe ser una imagen (jpg, png, gif, webp, avif o svg)")
+        raise HTTPException(status_code=422, detail="El archivo debe ser una imagen (jpg, png, gif, webp o avif)")
     contenido = await archivo.read()
     if not contenido:
         raise HTTPException(status_code=422, detail="El archivo está vacío")
