@@ -23,14 +23,25 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("Falta DATABASE_URL: copia .env.example como .env en la raíz del proyecto")
 
-TIPOS_IMAGEN = {
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-    "image/avif": ".avif",
-    # Sin SVG a propósito: un SVG puede llevar <script> y ejecutarlo en el navegador (XSS).
-}
+# Sin SVG a propósito: un SVG puede llevar <script> y ejecutarlo en el navegador (XSS).
+def extension_de_imagen(contenido: bytes) -> str | None:
+    """Mira los primeros bytes del archivo (su «firma») y dice qué imagen es.
+
+    No se usa el content_type ni el nombre del archivo: los manda el cliente
+    y se pueden falsificar. Devuelve None si no es una imagen permitida.
+    """
+    if contenido.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if contenido.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if contenido.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if contenido[:4] == b"RIFF" and contenido[8:12] == b"WEBP":
+        return ".webp"
+    if contenido[4:8] == b"ftyp" and contenido[8:12] in (b"avif", b"avis"):
+        return ".avif"
+    return None
+
 MAX_BYTES = 10 * 1024 * 1024  # 10 MB por imagen
 
 # check_connection: si PostgreSQL se reinició, descarta conexiones muertas y abre nuevas.
@@ -252,14 +263,15 @@ def resumen():
 
 @app.post("/api/imagenes", response_model=Subida, status_code=status.HTTP_201_CREATED, tags=["imagenes"])
 async def subir_imagen(archivo: UploadFile = File(...)):
-    extension = TIPOS_IMAGEN.get(archivo.content_type or "")
-    if extension is None:
-        raise HTTPException(status_code=422, detail="El archivo debe ser una imagen (jpg, png, gif, webp o avif)")
     contenido = await archivo.read()
     if not contenido:
         raise HTTPException(status_code=422, detail="El archivo está vacío")
     if len(contenido) > MAX_BYTES:
         raise HTTPException(status_code=422, detail="La imagen supera los 10 MB")
+    # El tipo se decide por el contenido real, no por lo que diga el navegador.
+    extension = extension_de_imagen(contenido)
+    if extension is None:
+        raise HTTPException(status_code=422, detail="El archivo debe ser una imagen (jpg, png, gif, webp o avif)")
     nombre = f"{uuid.uuid4().hex}{extension}"
     (UPLOAD_DIR / nombre).write_bytes(contenido)
     return {"url": f"/uploads/{nombre}"}
