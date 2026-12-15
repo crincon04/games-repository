@@ -150,6 +150,23 @@ def _cargar_juego(cur, juego_id: int) -> dict:
     return juego
 
 
+def _normalizar_compania(cur, compania: str, excluir_id: int | None = None) -> str:
+    """Si ya hay un juego con esa compañía escrita con otras mayúsculas,
+    devuelve como ya está guardada ("nintendo" -> "Nintendo"). Si no, la deja igual.
+
+    excluir_id: al editar se ignora el propio juego, para poder corregir
+    las mayúsculas de una compañía que solo tiene ese juego.
+    """
+    cur.execute(
+        """SELECT compania FROM juegos
+           WHERE lower(compania) = lower(%s) AND id <> %s
+           ORDER BY id LIMIT 1""",
+        (compania, excluir_id or 0),
+    )
+    fila = cur.fetchone()
+    return fila["compania"] if fila else compania
+
+
 def _guardar_imagenes(cur, juego_id: int, urls: list[str]) -> None:
     for orden, url in enumerate(urls):
         cur.execute(
@@ -187,7 +204,7 @@ def listar_juegos(compania: str | None = Query(default=None, description="Filtra
     """
     params: list = []
     if compania and compania.strip():
-        sql += " WHERE j.compania = %s"  # igual que GROUP BY compania del resumen
+        sql += " WHERE lower(j.compania) = lower(%s)"  # sin importar mayúsculas, igual que el resumen
         params.append(compania.strip())
     sql += " ORDER BY lower(j.nombre), j.id"
     with pool.connection() as conn, conn.cursor() as cur:
@@ -204,10 +221,11 @@ def ver_juego(juego_id: int):
 @app.post("/api/juegos", response_model=Juego, status_code=status.HTTP_201_CREATED, tags=["juegos"])
 def crear_juego(datos: JuegoIn):
     with pool.connection() as conn, conn.cursor() as cur:
+        compania = _normalizar_compania(cur, datos.compania)
         cur.execute(
             """INSERT INTO juegos (nombre, compania, descripcion, calificacion)
                VALUES (%s, %s, %s, %s) RETURNING id""",
-            (datos.nombre, datos.compania, datos.descripcion, datos.calificacion),
+            (datos.nombre, compania, datos.descripcion, datos.calificacion),
         )
         juego_id = cur.fetchone()["id"]
         _guardar_imagenes(cur, juego_id, datos.imagenes)
@@ -218,10 +236,11 @@ def crear_juego(datos: JuegoIn):
 def editar_juego(juego_id: int, datos: JuegoIn):
     with pool.connection() as conn, conn.cursor() as cur:
         anteriores = [i["url"] for i in _cargar_juego(cur, juego_id)["imagenes"]]
+        compania = _normalizar_compania(cur, datos.compania, excluir_id=juego_id)
         cur.execute(
             """UPDATE juegos SET nombre = %s, compania = %s, descripcion = %s, calificacion = %s
                WHERE id = %s""",
-            (datos.nombre, datos.compania, datos.descripcion, datos.calificacion, juego_id),
+            (datos.nombre, compania, datos.descripcion, datos.calificacion, juego_id),
         )
         cur.execute("DELETE FROM imagenes WHERE juego_id = %s", (juego_id,))
         _guardar_imagenes(cur, juego_id, datos.imagenes)
@@ -249,11 +268,13 @@ def borrar_juego(juego_id: int):
 def resumen():
     with pool.connection() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT compania,
+            # GROUP BY lower(...): "nintendo" y "Nintendo" cuentan como una sola compañía.
+            # MIN(compania) elige un solo nombre para mostrar del grupo.
+            """SELECT MIN(compania) AS compania,
                       COUNT(*)::int AS total,
                       ROUND(AVG(calificacion), 1)::float AS promedio
                FROM juegos
-               GROUP BY compania
+               GROUP BY lower(compania)
                ORDER BY lower(compania)"""
         )
         return cur.fetchall()
