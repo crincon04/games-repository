@@ -1,6 +1,7 @@
 """API del catálogo de juegos (FastAPI + PostgreSQL)."""
 
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -43,6 +44,9 @@ def extension_de_imagen(contenido: bytes) -> str | None:
     return None
 
 MAX_BYTES = 10 * 1024 * 1024  # 10 MB por imagen
+# Una imagen subida que ningún juego usa se borra cuando pasa este tiempo.
+# Se espera un rato porque el formulario sube la imagen antes de guardar el juego.
+MINUTOS_GRACIA = 60
 
 # check_connection: si PostgreSQL se reinició, descarta conexiones muertas y abre nuevas.
 pool = ConnectionPool(
@@ -56,6 +60,7 @@ pool = ConnectionPool(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     pool.open(wait=True)
+    _limpiar_subidas_huerfanas()
     yield
     pool.close()
 
@@ -183,6 +188,19 @@ def _borrar_archivos(urls: list[str]) -> None:
             ruta.unlink(missing_ok=True)
 
 
+def _limpiar_subidas_huerfanas() -> None:
+    """Borra de uploads/ las imágenes que ningún juego usa y que tienen más de
+    MINUTOS_GRACIA minutos. Pasa cuando alguien sube una imagen y después
+    cancela el formulario, o cuando falla el guardado del juego."""
+    with pool.connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT url FROM imagenes WHERE url LIKE '/uploads/%%'")
+        en_uso = {Path(fila["url"]).name for fila in cur.fetchall()}
+    limite = time.time() - MINUTOS_GRACIA * 60
+    for archivo in UPLOAD_DIR.iterdir():
+        if archivo.is_file() and archivo.name not in en_uso and archivo.stat().st_mtime < limite:
+            archivo.unlink(missing_ok=True)
+
+
 def _urls_huerfanas(cur, urls: list[str]) -> list[str]:
     huerfanas = []
     for url in urls:
@@ -284,6 +302,7 @@ def resumen():
 
 @app.post("/api/imagenes", response_model=Subida, status_code=status.HTTP_201_CREATED, tags=["imagenes"])
 async def subir_imagen(archivo: UploadFile = File(...)):
+    _limpiar_subidas_huerfanas()  # aprovecha cada subida para limpiar las abandonadas
     contenido = await archivo.read()
     if not contenido:
         raise HTTPException(status_code=422, detail="El archivo está vacío")
