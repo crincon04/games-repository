@@ -253,3 +253,39 @@ Tu entrega está lista cuando todo esto se cumple:
 > - Estructura de carpetas, explicada en pocas líneas.
 > - Endpoints de la API: método, ruta, qué hace y qué SQL corre (si usas un ORM, cómo ver la consulta que genera).
 > - Decisiones que tomaste y por qué (por ejemplo, dónde guardas las imágenes subidas).
+
+Que es la aplicacion?
+Es una aplicacion que registra videojuegos que suben los usuarios de el 1 a el 10, con imagenes que pueden ser subidas desde mi computador o con una url, cada juego tiene su propio apartado, y hay un resumen por compañia
+
+Requisitos para correrla
+Docker con docker compose Version Minima: Docker 20+, fue probado con docker 29.1 compose para PostgreSQL
+Python Version minima: 3.10 o superior, probado con 3.14 para el backend, (FastAPI)
+Node.Js con npm Version Minima: 20.19 + o 22.12 + probado con 26.14 para el front end (Nuxt 4)
+
+Pasos para levantarla desde 0:
+1. Clonar el repositorio: git clone https://github.com/crincon04/games-repository.git
+2. Crear el archivo .env cp .env.example .env
+3. Levantar la base de datos: docker compose up -d
+4.levantar el backend 
+cd backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/uvicorn app.main:app --reload --port 8000
+Deja esa terminal abierta. La API queda en http://localhost:8000/docs.
+5. Levantar el front end
+cd frontend
+npm install
+npm run dev
+Deja esa terminal abierta también.
+
+6. Abrir la aplicación
+
+Entra a http://localhost:3000.
+
+Las siguientes veces ya no necesitas los pasos 1 y 2, ni venv, pip install o npm install. Basta con:
+
+docker compose up -d
+en backend/: .venv/bin/uvicorn app.main:app --reload --port 8000
+en frontend/: npm run dev
+
+Estructura de las carpetas:
